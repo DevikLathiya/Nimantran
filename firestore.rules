@@ -1,0 +1,71 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function memberDoc(eventId) {
+      return get(/databases/$(database)/documents/events/$(eventId)/members/$(request.auth.uid));
+    }
+
+    function isActiveMember(eventId) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/events/$(eventId)/members/$(request.auth.uid))
+        && memberDoc(eventId).data.isActive == true;
+    }
+
+    function isAdmin(eventId) {
+      return isActiveMember(eventId) && memberDoc(eventId).data.role == 'admin';
+    }
+
+    function isManagerOrAdmin(eventId) {
+      return isActiveMember(eventId)
+        && (memberDoc(eventId).data.role == 'admin' || memberDoc(eventId).data.role == 'manager');
+    }
+
+    match /users/{userId} {
+      allow read, write: if isSignedIn() && request.auth.uid == userId;
+    }
+
+    match /events/{eventId} {
+      // Signed-in users can read events to join by 6-digit joinCode.
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.data.ownerId == request.auth.uid;
+      // Admin can update anything; joining users can only add their own UID to memberIds.
+      allow update: if isAdmin(eventId) || (
+        isSignedIn()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberIds'])
+        && request.resource.data.memberIds.hasAll(resource.data.memberIds)
+        && request.auth.uid in request.resource.data.memberIds
+      );
+      allow delete: if isAdmin(eventId);
+
+      // Members collection: Admin controls role & Active/Deactivate switch.
+      // New users may add themselves as 'sender' when joining with a code.
+      match /members/{memberId} {
+        allow read: if isActiveMember(eventId) || (isSignedIn() && request.auth.uid == memberId);
+        allow create: if isSignedIn() && (
+          isAdmin(eventId) ||
+          (request.auth.uid == memberId && request.resource.data.role == 'sender' && request.resource.data.isActive == true)
+        );
+        allow update, delete: if isAdmin(eventId);
+      }
+
+      // Guests collection:
+      // - Read: any active member
+      // - Create / Delete: Admin or Manager
+      // - Update: Admin/Manager (all fields) OR active Sender (File Sent / Call Done status only)
+      match /guests/{guestId} {
+        allow read: if isActiveMember(eventId);
+        allow create, delete: if isManagerOrAdmin(eventId);
+        allow update: if isManagerOrAdmin(eventId) || (
+          isActiveMember(eventId)
+          && request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['fileSent', 'sentBy', 'sentAt', 'callDone', 'calledBy', 'calledAt'])
+        );
+      }
+    }
+  }
+}
